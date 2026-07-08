@@ -11,6 +11,8 @@
 
 APP_NAME="Claude Code"
 STATE_DIR="${NOTIFY_STATE_DIR:-/tmp/cc-hook-notify/state}"
+LISTENER_TIMEOUT="${NOTIFY_LISTENER_TIMEOUT:-21600}"  # 6h safety net for the click listener
+_NOTIFY_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 # Is $1 an ancestor of (or equal to) pid $2? The terminal emulator process that
 # owns the X11 window is always an ancestor of the tmux client running inside it.
@@ -57,6 +59,24 @@ in_focus() {
     return 1
 }
 
+# find_terminal_window <tmux-session-name>
+# Prints the X11 window id (hex, as wmctrl reports it) hosting a client
+# attached to the given tmux session, or nothing if none is found.
+find_terminal_window() {
+    local sess="$1" cpid wid wpid
+    while read -r cpid; do
+        [ -n "$cpid" ] || continue
+        while read -r wid wpid; do
+            [ -n "$wid" ] && [ -n "$wpid" ] || continue
+            if is_ancestor "$wpid" "$cpid"; then
+                echo "$wid"
+                return 0
+            fi
+        done < <(wmctrl -lp 2>/dev/null | awk '{print $1, $3}')
+    done < <(tmux list-clients -t "$sess" -F '#{client_pid}' 2>/dev/null)
+    return 1
+}
+
 # send_notification <info|warn|ask> <summary> [body]
 # Never fatal to the caller: always returns 0, even if delivery fails.
 send_notification() {
@@ -80,6 +100,42 @@ send_notification() {
     if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
         echo "notify-common: no DBUS_SESSION_BUS_ADDRESS; cannot deliver notification" >&2
         return 0
+    fi
+
+    local urgency_byte=1
+    [ "$urgency" = "critical" ] && urgency_byte=2
+
+    # Preferred path: raw D-Bus Notify call with a "default" click action, so
+    # clicking the notification can refocus the pane it came from. notify-send
+    # exits immediately and can't catch the click, so we bypass it here.
+    if [ -n "${TMUX_PANE:-}" ] && command -v gdbus >/dev/null 2>&1 \
+       && command -v dbus-monitor >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        local reply notif_id gdbus_rc
+        reply=$(gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify -- \
+            "$APP_NAME" 0 "$icon" "$summary" "$body" \
+            "['default', '', 'focus', 'Focus terminal']" \
+            "{'urgency': <byte $urgency_byte>, 'category': <'im'>}" \
+            -1 2>/dev/null)
+        gdbus_rc=$?
+        notif_id=""
+        if [ "$gdbus_rc" -eq 0 ] && [[ "$reply" == *uint32* ]]; then
+            # reply looks like "(uint32 36,)" — strip up to "uint32 " first so
+            # we don't accidentally match the "32" inside the word "uint32".
+            notif_id="${reply#*uint32 }"
+            notif_id="${notif_id%%[!0-9]*}"
+        fi
+
+        if [ -n "$notif_id" ]; then
+            if [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ]; then
+                setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$notif_id" "$TMUX_PANE" \
+                    </dev/null >/dev/null 2>&1 &
+                disown
+            fi
+            return 0
+        fi
+        echo "notify-common: gdbus Notify failed; falling back to notify-send" >&2
     fi
 
     notify-send \
