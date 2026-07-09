@@ -28,16 +28,20 @@ is_ancestor() {
     return 1
 }
 
-in_focus() {
-    [ -n "${TMUX:-}" ] || return 1
+# pane_in_focus <tmux-pane-id>
+# True if the given tmux pane is the one currently focused in the X11 window
+# manager. Parameterized (rather than reading $TMUX_PANE) so it can also be
+# used by notify-listener.sh, which runs detached and needs to check the
+# *origin* pane's focus, not its own.
+pane_in_focus() {
+    local pane="$1"
+    [ -n "$pane" ] || return 1
     [ -n "${DISPLAY:-}" ] || return 1
     command -v tmux    >/dev/null 2>&1 || return 1
     command -v xdotool >/dev/null 2>&1 || return 1
     command -v xprop   >/dev/null 2>&1 || return 1
 
-    local pane sess win_active attached aw active_pid cpid
-    pane="${TMUX_PANE:-}"
-    [ -n "$pane" ] || return 1
+    local sess win_active attached aw active_pid cpid
 
     sess=$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null) || return 1
     win_active=$(tmux display-message -p -t "$pane" '#{window_active}' 2>/dev/null) || return 1
@@ -57,6 +61,11 @@ in_focus() {
     done < <(tmux list-clients -t "$sess" -F '#{client_pid}' 2>/dev/null)
 
     return 1
+}
+
+in_focus() {
+    [ -n "${TMUX:-}" ] || return 1
+    pane_in_focus "${TMUX_PANE:-}"
 }
 
 # find_terminal_window <tmux-session-name>
