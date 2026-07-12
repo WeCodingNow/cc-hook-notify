@@ -92,31 +92,55 @@ All delivery goes through `lib/notify-common.sh`, which:
 
 ## Installation
 
-This lives entirely under `.claude/` so it works with Claude Code's project
-hook mechanism without any separate install step:
+### Requirements
 
-1. Copy `.claude/hooks/` and the `hooks` section of `.claude/settings.json`
-   into your project (or clone/merge this whole repo if you want it
-   standalone).
-2. Make sure the required binaries above are installed, e.g. on Debian/Ubuntu
-   with X11:
+Make sure the required binaries above are installed, e.g. on Debian/Ubuntu
+with X11:
 
-   ```sh
-   sudo apt install jq tmux xdotool x11-utils wmctrl libnotify-bin libglib2.0-bin
-   ```
+```sh
+sudo apt install jq tmux xdotool x11-utils wmctrl libnotify-bin libglib2.0-bin
+```
 
-   or on KDE Plasma Wayland:
+or on KDE Plasma Wayland:
 
-   ```sh
-   sudo apt install jq tmux libnotify-bin libglib2.0-bin
-   cargo install kdotool
-   ```
+```sh
+sudo apt install jq tmux libnotify-bin libglib2.0-bin
+cargo install kdotool
+```
 
-3. Run Claude Code from inside a tmux pane, in a supported session (X11,
-   Xwayland, or KDE Plasma Wayland).
+Then run Claude Code from inside a tmux pane, in a supported session (X11,
+Xwayland, or KDE Plasma Wayland).
 
-That's it — no build step, no dependencies beyond the shell scripts and the
-system binaries.
+No build step, no dependencies beyond the shell scripts and the system
+binaries.
+
+### Option 1: global install script (recommended)
+
+```sh
+./install.sh
+```
+
+This does two things:
+
+1. **Symlinks** `.claude/hooks/on-stop.sh`, `.claude/hooks/on-notification.sh`,
+   and `.claude/hooks/lib/` to `~/.claude/hooks/`, so `settings.json`
+   references stable paths that don't depend on where this repo happens to
+   live (or whose home directory it was cloned under).
+2. **Merges** `Stop` and `Notification` (`permission_prompt`, `idle_prompt`)
+   hook entries pointing at those symlinks into `~/.claude/settings.json`,
+   creating the file and any missing `hooks`/`hooks.Stop`/`hooks.Notification`
+   keys as needed.
+
+It's idempotent — safe to re-run, never duplicates an entry, and never
+touches any other hooks already registered under `Stop`/`Notification`.
+Requires `jq`. Applied globally, this fires for every project you run
+Claude Code in (from inside a supported tmux session), not just this repo.
+
+### Option 2: per-project copy
+
+Copy `.claude/hooks/` and the `hooks` section of `.claude/settings.json`
+into your project (or clone/merge this whole repo if you want it
+standalone). Scoped to that one project only.
 
 ## Configuration
 
