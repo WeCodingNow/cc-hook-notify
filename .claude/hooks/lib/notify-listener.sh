@@ -70,11 +70,8 @@ refocus_pane() {
     tmux select-window -t "$pane" 2>/dev/null
     tmux select-pane -t "$pane" 2>/dev/null
 
-    command -v wmctrl  >/dev/null 2>&1 || return 0
-    command -v xdotool >/dev/null 2>&1 || return 0
-
     wid="$(find_terminal_window "$sess")"
-    [ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1
+    [ -n "$wid" ] && activate_window "$wid"
     return 0
 }
 

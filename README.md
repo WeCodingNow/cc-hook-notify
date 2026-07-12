@@ -9,32 +9,47 @@ window.
 
 ## Requirements — read this first
 
-This only works in one specific environment. If your setup doesn't match, the
-hooks will silently no-op (fail open, i.e. they'll just always send the
-notification) rather than error, so it's easy to install this and not realize
-it isn't doing what you expect.
+This only works in specific environments. If your setup isn't one of the
+supported window backends below, the hooks silently no-op (fail open, i.e.
+they'll just always send the notification, and click-to-focus won't raise
+the terminal window) rather than error, so it's easy to install this and not
+realize it isn't doing everything you'd expect.
 
-- **X11, not Wayland.** Focus detection and window activation shell out to
-  `xdotool`, `xprop`, and `wmctrl`, which only work against an X11 window
-  manager (or Xwayland with those tools bridged — untested). Under a native
-  Wayland compositor this won't work.
+- **A supported window backend**, for focus detection (suppressing
+  notifications when you're already looking at the pane) and window
+  activation (click-to-focus). Backend is auto-detected from the session
+  environment; see `.claude/hooks/lib/notify-backend-*.sh`.
+  - **X11** — needs `xdotool`, `xprop`, and `wmctrl` on `PATH`. Also covers
+    Xwayland with those tools bridged (untested).
+  - **KDE Plasma, Wayland** — needs [`kdotool`](https://github.com/jinliu/kdotool)
+    on `PATH` (`cargo install kdotool`; KDE Plasma 6 only). Drives KWin's
+    scripting API over D-Bus in place of `xdotool`/`xprop`/`wmctrl`.
+  - **Everything else** (GNOME, Sway, Hyprland, other/unknown Wayland
+    compositors) — not implemented yet. There's no cross-compositor Wayland
+    API for this; each one needs its own backend (GNOME in particular has no
+    solution without a third-party Shell extension). Adding one means
+    implementing `backend_focused_window_pid`, `backend_list_window_pids`,
+    and `backend_activate_window` in a new `notify-backend-*.sh` (see
+    `notify-backend-kde-wayland.sh` for the shape) and wiring it into
+    `_detect_backend`/`_ensure_backend_loaded` in `notify-common.sh`.
 - **tmux.** Claude Code must be running inside a tmux pane. Focus detection
   checks whether your tmux pane/window is the active one *and* whether the
-  tmux client's terminal is the X11-focused window, by walking process
-  ancestry from the active window's PID up to the tmux client. No tmux, no
-  focus gating.
+  tmux client's terminal is the window-backend-focused window, by walking
+  process ancestry from the focused window's PID up to the tmux client. No
+  tmux, no focus gating.
 - **A D-Bus session bus + a notification daemon.** Notifications are delivered
   via `org.freedesktop.Notifications` (raw `gdbus` call, with a `notify-send`
   fallback). Needs `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon
   running (most Linux desktop environments ship one).
-- **Required binaries on `PATH`:** `jq`, `tmux`, `xdotool`, `xprop`, `wmctrl`,
-  `gdbus`, `dbus-monitor`. Click-to-focus additionally needs `gdbus` +
-  `dbus-monitor` to listen for the click; if either is missing you still get
-  the notification, just without the click action.
+- **Required binaries on `PATH`:** `jq`, `tmux`, `gdbus`, `dbus-monitor`, plus
+  whichever window backend's binaries apply (above). Click-to-focus
+  additionally needs `gdbus` + `dbus-monitor` to listen for the click; if
+  either is missing you still get the notification, just without the click
+  action.
 
-In short: this is built for **Linux + X11 (or XWayland) + tmux**. It is not
-going to help you on macOS, Wayland-only setups, or if you run Claude Code
-outside tmux.
+In short: this is built for **Linux + (X11, Xwayland, or KDE Plasma Wayland)
++ tmux**. It is not going to help you on macOS, GNOME/Sway/Hyprland/other
+Wayland compositors (yet), or if you run Claude Code outside tmux.
 
 ## What it does
 
@@ -53,16 +68,16 @@ Two hooks are wired up in `.claude/settings.json`:
 
 All delivery goes through `lib/notify-common.sh`, which:
 
-- Checks whether the originating tmux pane is currently the X11-focused
-  window, and **suppresses the notification if you're already looking at
-  it** (override with `NOTIFY_FORCE=1`).
+- Checks whether the originating tmux pane is currently the focused window
+  (via the detected window backend), and **suppresses the notification if
+  you're already looking at it** (override with `NOTIFY_FORCE=1`).
 - Sends the notification over D-Bus with a "Focus terminal" default click
   action.
 - Spawns `lib/notify-listener.sh` (detached, via `setsid`) to watch for that
   click and, when it happens, refocus the originating tmux pane and its
-  terminal window (`tmux select-pane` + `xdotool windowactivate`). It also
-  polls to proactively close the notification if you switch back to the pane
-  manually instead of clicking.
+  terminal window (`tmux select-pane` + the window backend's activate call).
+  It also polls to proactively close the notification if you switch back to
+  the pane manually instead of clicking.
 
 ## Installation
 
@@ -72,13 +87,22 @@ hook mechanism without any separate install step:
 1. Copy `.claude/hooks/` and the `hooks` section of `.claude/settings.json`
    into your project (or clone/merge this whole repo if you want it
    standalone).
-2. Make sure the required binaries above are installed, e.g. on Debian/Ubuntu:
+2. Make sure the required binaries above are installed, e.g. on Debian/Ubuntu
+   with X11:
 
    ```sh
    sudo apt install jq tmux xdotool x11-utils wmctrl libglib2.0-bin dbus
    ```
 
-3. Run Claude Code from inside a tmux pane, in an X11 session.
+   or on KDE Plasma Wayland:
+
+   ```sh
+   sudo apt install jq tmux libglib2.0-bin dbus
+   cargo install kdotool
+   ```
+
+3. Run Claude Code from inside a tmux pane, in a supported session (X11,
+   Xwayland, or KDE Plasma Wayland).
 
 That's it — no build step, no dependencies beyond the shell scripts and the
 system binaries.
