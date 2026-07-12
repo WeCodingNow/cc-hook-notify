@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Code
+Comment=Desktop notifications from the cc-hook-notify Claude Code hooks
+Icon=dialog-information
+Exec=true
+Terminal=false
+NoDisplay=true

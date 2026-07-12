@@ -38,14 +38,16 @@ realize it isn't doing everything you'd expect.
   process ancestry from the focused window's PID up to the tmux client. No
   tmux, no focus gating.
 - **A D-Bus session bus + a notification daemon.** Notifications are delivered
-  via `org.freedesktop.Notifications` (raw `gdbus` call, with a `notify-send`
-  fallback). Needs `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon
-  running (most Linux desktop environments ship one).
-- **Required binaries on `PATH`:** `jq`, `tmux`, `gdbus`, `dbus-monitor`, plus
+  via `notify-send` (needs its `-A`/`--wait`/`--id-fd` flags — libnotify
+  0.7.7+ — for the click-to-focus action button; older `notify-send`
+  versions still deliver plain notifications, just without the button).
+  Needs `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon running
+  (most Linux desktop environments ship one).
+- **Required binaries on `PATH`:** `jq`, `tmux`, `notify-send`, plus
   whichever window backend's binaries apply (above). Click-to-focus
-  additionally needs `gdbus` + `dbus-monitor` to listen for the click; if
-  either is missing you still get the notification, just without the click
-  action.
+  additionally uses `gdbus` to proactively close the notification if you
+  switch back to the pane manually instead of clicking; if it's missing
+  you still get the click-to-focus button, just not that convenience.
 
 In short: this is built for **Linux + (X11, Xwayland, or KDE Plasma Wayland)
 + tmux**. It is not going to help you on macOS, GNOME/Sway/Hyprland/other
@@ -71,13 +73,22 @@ All delivery goes through `lib/notify-common.sh`, which:
 - Checks whether the originating tmux pane is currently the focused window
   (via the detected window backend), and **suppresses the notification if
   you're already looking at it** (override with `NOTIFY_FORCE=1`).
-- Sends the notification over D-Bus with a "Focus terminal" default click
-  action.
-- Spawns `lib/notify-listener.sh` (detached, via `setsid`) to watch for that
-  click and, when it happens, refocus the originating tmux pane and its
-  terminal window (`tmux select-pane` + the window backend's activate call).
-  It also polls to proactively close the notification if you switch back to
-  the pane manually instead of clicking.
+- Spawns `lib/notify-listener.sh` (detached, via `setsid`), which sends the
+  notification via `notify-send` with a "Focus terminal" action button and
+  blocks on it (`--wait`). When that action is invoked, it refocuses the
+  originating tmux pane and its terminal window (`tmux select-pane` + the
+  window backend's activate call). It also polls to proactively close the
+  notification if you switch back to the pane manually instead of clicking.
+  (An earlier version drove a raw `org.freedesktop.Notifications.Notify`
+  D-Bus call directly and watched `dbus-monitor` for the click — that never
+  delivered a click signal on Plasma 6.7, a known upstream bug
+  ([KDE#314357](https://bugs.kde.org/show_bug.cgi?id=314357)), even though
+  the daemon reports action support. Driving `notify-send`'s own action
+  handling instead was confirmed to work.)
+- Notifications don't auto-expire by default (`NOTIFY_EXPIRE_TIME=0`) — they
+  stay up until you click, switch back to the pane, or the listener's
+  safety-net timeout elapses, since the whole point is that you might not
+  be looking at the screen when they fire.
 
 ## Installation
 
@@ -91,13 +102,13 @@ hook mechanism without any separate install step:
    with X11:
 
    ```sh
-   sudo apt install jq tmux xdotool x11-utils wmctrl libglib2.0-bin dbus
+   sudo apt install jq tmux xdotool x11-utils wmctrl libnotify-bin libglib2.0-bin
    ```
 
    or on KDE Plasma Wayland:
 
    ```sh
-   sudo apt install jq tmux libglib2.0-bin dbus
+   sudo apt install jq tmux libnotify-bin libglib2.0-bin
    cargo install kdotool
    ```
 
@@ -119,6 +130,17 @@ A couple of environment variables tune behavior (see `lib/notify-common.sh`):
   click-listener process (default `21600`, i.e. 6h).
 - `NOTIFY_FOCUS_POLL_INTERVAL` — how often the listener polls for you having
   manually switched back to the pane (default `2` seconds).
+- `NOTIFY_EXPIRE_TIME` — how long (ms) a notification stays up before
+  auto-expiring; `0` (the default) means never, matching
+  `NOTIFY_LISTENER_TIMEOUT` as the outer bound.
+
+The first time it sends a notification, this hook also installs a minimal,
+hidden `.desktop` file (`cc-hook-notify.desktop`) into
+`$XDG_DATA_HOME/applications` (default `~/.local/share/applications`). Some
+notification daemons (observed on Plasma 6.7) only persist a notification
+into their history if the sender is associated with a real installed
+`.desktop` file via the `desktop-entry` hint — without it, notifications
+still pop up but vanish once dismissed instead of being recoverable later.
 
 ## Testing it manually
 

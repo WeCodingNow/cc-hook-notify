@@ -1,67 +1,94 @@
 #!/usr/bin/env bash
 #
-# notify-listener.sh <notification-id> <tmux-pane-id>
+# notify-listener.sh <tmux-pane-id> <icon> <urgency> <summary> [body]
 #
-# Spawned detached (setsid + disowned) by notify-common.sh's send_notification
-# right after a notification is sent via a raw D-Bus Notify call. Watches for
-# that notification's ActionInvoked signal and, if seen, refocuses the tmux
-# pane + terminal window it came from. Also polls whether the origin pane
-# regains focus on its own (user switched back manually instead of clicking)
-# and closes the notification proactively in that case. Exits on
-# NotificationClosed (dismissed, expired, clicked, or closed by our own focus
-# poll — all close the notification) or after LISTENER_TIMEOUT seconds,
-# whichever comes first.
+# Spawned detached (setsid + disowned) by notify-common.sh's send_notification.
+# Drives notify-send's own action/wait support (-A/--wait/--id-fd) to display
+# a "Focus terminal" action button and block until the notification closes,
+# then refocuses the origin tmux pane + terminal window if that action was
+# invoked. Also polls whether the origin pane regains focus on its own (user
+# switched back manually instead of clicking) and proactively closes the
+# notification in that case, via the id captured through --id-fd.
+#
+# Earlier versions of this hook drove a raw D-Bus Notify call and parsed
+# dbus-monitor output for ActionInvoked directly. That never delivered a
+# click signal on Plasma 6.7 (KDE bug 314357 — notification action buttons /
+# clicks don't fire at all in some Plasma configurations), even though the
+# same daemon reports 'actions' as a supported capability. Going through
+# notify-send's own -A/--wait, instead of a hand-rolled Notify call, was
+# confirmed to work end-to-end on the same system, so that's the supported
+# path now.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 # shellcheck source=notify-common.sh
 source "$SCRIPT_DIR/notify-common.sh"
 
-notif_id="${1:?notification id required}"
-pane_id="${2:?tmux pane id required}"
+pane_id="${1:?tmux pane id required}"
+icon="${2:?icon required}"
+urgency="${3:?urgency required}"
+summary="${4:?summary required}"
+body="${5:-}"
 
-# dbus-monitor is backgrounded directly (not via `timeout | ...` process
-# substitution — that left dbus-monitor orphaned and running because bash's
-# `exit` blocks waiting to reap a still-live process-substitution child,
-# hanging this script indefinitely). We track its real pid and kill it
-# ourselves on any exit path, plus a watchdog as the LISTENER_TIMEOUT safety net.
-fifo_dir="$(mktemp -d)"
-fifo="$fifo_dir/dbus.fifo"
-mkfifo "$fifo"
+work_dir="$(mktemp -d)"
+id_file="$work_dir/id"
+action_file="$work_dir/action"
 
-dbus_pid=""
+notify_pid=""
 watchdog_pid=""
 focus_poll_pid=""
 cleanup() {
-    [ -n "$dbus_pid" ] && kill "$dbus_pid" >/dev/null 2>&1
+    [ -n "$notify_pid" ] && kill "$notify_pid" >/dev/null 2>&1
     [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1
     [ -n "$focus_poll_pid" ] && kill "$focus_poll_pid" >/dev/null 2>&1
-    rm -rf "$fifo_dir"
+    rm -rf "$work_dir"
 }
 trap cleanup EXIT
 
-dbus-monitor --session "interface='org.freedesktop.Notifications'" > "$fifo" 2>/dev/null &
-dbus_pid=$!
+desktop_entry_args=()
+if _ensure_desktop_entry_installed; then
+    desktop_entry_args=(--hint="string:desktop-entry:$_NOTIFY_DESKTOP_ENTRY_ID")
+fi
 
-( sleep "$LISTENER_TIMEOUT"; kill "$dbus_pid" >/dev/null 2>&1 ) &
+notify-send \
+    --app-name="$APP_NAME" \
+    --urgency="$urgency" \
+    --icon="$icon" \
+    --category="im" \
+    "${desktop_entry_args[@]}" \
+    --expire-time="${NOTIFY_EXPIRE_TIME:-0}" \
+    --id-fd=3 3>"$id_file" \
+    --action="focus=Focus terminal" \
+    --wait \
+    -- "$summary" "$body" \
+    > "$action_file" 2>/dev/null &
+notify_pid=$!
+
+( sleep "$LISTENER_TIMEOUT"; kill "$notify_pid" >/dev/null 2>&1 ) &
 watchdog_pid=$!
 
-# If the user manually switches back to the origin pane instead of clicking
-# the notification (e.g. they answer a permission prompt straight from the
-# keyboard), the notification is left dangling on screen. Poll for that pane
-# regaining focus and proactively close it — closing it here fires
-# NotificationClosed, which the main read loop below picks up as its normal
-# exit path, so cleanup stays in one place.
-( while sleep "${NOTIFY_FOCUS_POLL_INTERVAL:-2}"; do
-      if pane_in_focus "$pane_id"; then
-          gdbus call --session --dest org.freedesktop.Notifications \
-              --object-path /org/freedesktop/Notifications \
-              --method org.freedesktop.Notifications.CloseNotification -- \
-              "$notif_id" >/dev/null 2>&1
-          break
-      fi
-  done ) &
-focus_poll_pid=$!
+# Wait briefly for notify-send to have written the notification id before
+# starting the focus poll — it needs the id to close the notification early.
+notif_id=""
+for _ in $(seq 1 50); do
+    [ -s "$id_file" ] && { notif_id="$(tr -d '[:space:]' <"$id_file")"; break; }
+    kill -0 "$notify_pid" >/dev/null 2>&1 || break
+    sleep 0.1
+done
+
+if [ -n "$notif_id" ]; then
+    ( while sleep "${NOTIFY_FOCUS_POLL_INTERVAL:-2}"; do
+          kill -0 "$notify_pid" >/dev/null 2>&1 || break
+          if pane_in_focus "$pane_id"; then
+              gdbus call --session --dest org.freedesktop.Notifications \
+                  --object-path /org/freedesktop/Notifications \
+                  --method org.freedesktop.Notifications.CloseNotification -- \
+                  "$notif_id" >/dev/null 2>&1
+              break
+          fi
+      done ) &
+    focus_poll_pid=$!
+fi
 
 refocus_pane() {
     local pane="$1" sess wid
@@ -75,29 +102,9 @@ refocus_pane() {
     return 0
 }
 
-state=""
-while IFS= read -r line; do
-    if [[ "$line" == signal*member=ActionInvoked ]]; then
-        state="action"
-        continue
-    elif [[ "$line" == signal*member=NotificationClosed ]]; then
-        state="closed"
-        continue
-    elif [[ "$line" == "method call"* || "$line" == "signal "* ]]; then
-        state=""
-        continue
-    fi
+wait "$notify_pid" 2>/dev/null
+notify_pid=""
 
-    if [ -n "$state" ] && [[ "$line" == *"uint32 "* ]]; then
-        id="${line#*uint32 }"
-        id="${id%%[!0-9]*}"
-        if [ "$id" = "$notif_id" ]; then
-            if [ "$state" = "action" ]; then
-                refocus_pane "$pane_id"
-            else
-                exit 0
-            fi
-        fi
-        state=""
-    fi
-done < "$fifo"
+if [ "$(cat "$action_file" 2>/dev/null)" = "focus" ]; then
+    refocus_pane "$pane_id"
+fi

@@ -22,6 +22,37 @@ LISTENER_TIMEOUT="${NOTIFY_LISTENER_TIMEOUT:-21600}"  # 6h safety net for the cl
 _NOTIFY_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 _NOTIFY_BACKEND=""
 _NOTIFY_BACKEND_LOADED=""
+_NOTIFY_DESKTOP_ENTRY_ID="cc-hook-notify"
+_NOTIFY_DESKTOP_ENTRY_READY=""
+
+# _ensure_desktop_entry_installed
+# Some notification servers (observed on Plasma 6.7) only persist a
+# notification into their history/"bell" if the sender is associated with a
+# real installed .desktop file via the 'desktop-entry' hint — notifications
+# without it still pop up but vanish once dismissed. Installs a minimal,
+# NoDisplay .desktop file for this hook into the user's applications dir
+# (idempotent, memoized per-process) so send_notification can pass that hint.
+# Returns 1 (caller should just omit the hint) if it can't be installed.
+_ensure_desktop_entry_installed() {
+    if [ "$_NOTIFY_DESKTOP_ENTRY_READY" = "1" ]; then
+        return 0
+    elif [ "$_NOTIFY_DESKTOP_ENTRY_READY" = "0" ]; then
+        return 1
+    fi
+
+    local src="$_NOTIFY_LIB_DIR/cc-hook-notify.desktop"
+    local dst_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local dst="$dst_dir/${_NOTIFY_DESKTOP_ENTRY_ID}.desktop"
+
+    if [ -f "$src" ] \
+       && { [ -f "$dst" ] && cmp -s "$src" "$dst" 2>/dev/null || { mkdir -p "$dst_dir" 2>/dev/null && cp "$src" "$dst" 2>/dev/null; }; }; then
+        _NOTIFY_DESKTOP_ENTRY_READY="1"
+        return 0
+    fi
+
+    _NOTIFY_DESKTOP_ENTRY_READY="0"
+    return 1
+}
 
 # _detect_backend
 # Picks a window backend from the session environment. Doesn't check that
@@ -175,40 +206,26 @@ send_notification() {
         return 0
     fi
 
-    local urgency_byte=1
-    [ "$urgency" = "critical" ] && urgency_byte=2
+    # Preferred path: hand delivery off to notify-listener.sh, which drives
+    # notify-send's own -A/--wait support to show a "Focus terminal" action
+    # and block until it's invoked or the notification closes some other
+    # way. (An earlier version made a raw D-Bus Notify call and parsed
+    # dbus-monitor output for ActionInvoked directly — that never delivered
+    # a click signal on Plasma 6.7, see KDE bug 314357, even though the
+    # daemon reports 'actions' as supported. notify-send's own -A/--wait was
+    # confirmed to work end-to-end on the same system.)
+    if [ -n "${TMUX_PANE:-}" ] && command -v notify-send >/dev/null 2>&1 \
+       && [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ] \
+       && notify-send --help 2>&1 | grep -q -- '--action'; then
+        setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$TMUX_PANE" "$icon" "$urgency" "$summary" "$body" \
+            </dev/null >/dev/null 2>&1 &
+        disown
+        return 0
+    fi
 
-    # Preferred path: raw D-Bus Notify call with a "default" click action, so
-    # clicking the notification can refocus the pane it came from. notify-send
-    # exits immediately and can't catch the click, so we bypass it here.
-    if [ -n "${TMUX_PANE:-}" ] && command -v gdbus >/dev/null 2>&1 \
-       && command -v dbus-monitor >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-        local reply notif_id gdbus_rc
-        reply=$(gdbus call --session --dest org.freedesktop.Notifications \
-            --object-path /org/freedesktop/Notifications \
-            --method org.freedesktop.Notifications.Notify -- \
-            "$APP_NAME" 0 "$icon" "$summary" "$body" \
-            "['default', '', 'focus', 'Focus terminal']" \
-            "{'urgency': <byte $urgency_byte>, 'category': <'im'>}" \
-            -1 2>/dev/null)
-        gdbus_rc=$?
-        notif_id=""
-        if [ "$gdbus_rc" -eq 0 ] && [[ "$reply" == *uint32* ]]; then
-            # reply looks like "(uint32 36,)" — strip up to "uint32 " first so
-            # we don't accidentally match the "32" inside the word "uint32".
-            notif_id="${reply#*uint32 }"
-            notif_id="${notif_id%%[!0-9]*}"
-        fi
-
-        if [ -n "$notif_id" ]; then
-            if [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ]; then
-                setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$notif_id" "$TMUX_PANE" \
-                    </dev/null >/dev/null 2>&1 &
-                disown
-            fi
-            return 0
-        fi
-        echo "notify-common: gdbus Notify failed; falling back to notify-send" >&2
+    local desktop_entry_args=()
+    if _ensure_desktop_entry_installed; then
+        desktop_entry_args=(--hint="string:desktop-entry:$_NOTIFY_DESKTOP_ENTRY_ID")
     fi
 
     notify-send \
@@ -216,6 +233,7 @@ send_notification() {
         --urgency="$urgency" \
         --icon="$icon" \
         --category="im" \
+        "${desktop_entry_args[@]}" \
         -- \
         "$summary" "$body" \
         || echo "notify-common: notify-send failed" >&2
