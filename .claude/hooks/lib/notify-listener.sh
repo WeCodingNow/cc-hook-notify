@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# notify-listener.sh <tmux-pane-id> <icon> <urgency> <summary> [body]
+# notify-listener.sh <tmux-pane-id> <icon> <urgency> <summary> [body] [expire-time]
 #
 # Spawned detached (setsid + disowned) by notify-common.sh's send_notification.
 # Drives notify-send's own action/wait support (-A/--wait/--id-fd) to display
@@ -29,6 +29,7 @@ icon="${2:?icon required}"
 urgency="${3:?urgency required}"
 summary="${4:?summary required}"
 body="${5:-}"
+expire_time="${6:-0}"
 
 work_dir="$(mktemp -d)"
 id_file="$work_dir/id"
@@ -56,7 +57,7 @@ notify-send \
     --icon="$icon" \
     --category="im" \
     "${desktop_entry_args[@]}" \
-    --expire-time="${NOTIFY_EXPIRE_TIME:-0}" \
+    --expire-time="$expire_time" \
     --id-fd=3 3>"$id_file" \
     --action="focus=Focus terminal" \
     --wait \

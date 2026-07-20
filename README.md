@@ -85,10 +85,13 @@ All delivery goes through `lib/notify-common.sh`, which:
   ([KDE#314357](https://bugs.kde.org/show_bug.cgi?id=314357)), even though
   the daemon reports action support. Driving `notify-send`'s own action
   handling instead was confirmed to work.)
-- Notifications don't auto-expire by default (`NOTIFY_EXPIRE_TIME=0`) — they
-  stay up until you click, switch back to the pane, or the listener's
-  safety-net timeout elapses, since the whole point is that you might not
-  be looking at the screen when they fire.
+- Expiry depends on urgency. `permission_prompt` notifications need a
+  decision, so they're sticky by default — they stay up until you click,
+  switch back to the pane, or the listener's safety-net timeout elapses,
+  since the whole point is that you might not be looking at the screen when
+  they fire. `Stop`/`idle_prompt` notifications are just FYI, so they
+  auto-dismiss after a few seconds instead of sitting there needing to be
+  cleared. Override either default with `NOTIFY_EXPIRE_TIME`.
 
 ## Installation
 
@@ -155,8 +158,11 @@ A couple of environment variables tune behavior (see `lib/notify-common.sh`):
 - `NOTIFY_FOCUS_POLL_INTERVAL` — how often the listener polls for you having
   manually switched back to the pane (default `2` seconds).
 - `NOTIFY_EXPIRE_TIME` — how long (ms) a notification stays up before
-  auto-expiring; `0` (the default) means never, matching
-  `NOTIFY_LISTENER_TIMEOUT` as the outer bound.
+  auto-expiring, overriding the per-level default for every notification.
+  Unset, informational notifications (`Stop`, `idle_prompt`) auto-expire
+  after `5000` (5s); `permission_prompt` notifications stay up
+  (`0`, never) until acted on, matching `NOTIFY_LISTENER_TIMEOUT` as the
+  outer bound.
 
 The first time it sends a notification, this hook also installs a minimal,
 hidden `.desktop` file (`cc-hook-notify.desktop`) into

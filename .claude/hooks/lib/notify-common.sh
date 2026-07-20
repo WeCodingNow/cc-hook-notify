@@ -183,13 +183,20 @@ activate_window() {
 
 # send_notification <info|warn|ask> <summary> [body]
 # Never fatal to the caller: always returns 0, even if delivery fails.
+#
+# Expiry defaults by level: info notifications ("Claude finished", "Claude is
+# waiting") are FYI, not an action item, so they auto-dismiss like a normal
+# notification. warn/ask notifications block on a decision only you can make,
+# so they stay up (sticky) until you act, matching NOTIFY_LISTENER_TIMEOUT as
+# the outer bound. NOTIFY_EXPIRE_TIME, if set, overrides the default for
+# every level.
 send_notification() {
-    local level="$1" summary="$2" body="${3:-}" icon urgency force="${NOTIFY_FORCE:-0}"
+    local level="$1" summary="$2" body="${3:-}" icon urgency expire_time force="${NOTIFY_FORCE:-0}"
 
     case "$level" in
-        info) icon="dialog-information"; urgency="normal"   ;;
-        warn) icon="dialog-warning";     urgency="critical" ;;
-        ask)  icon="dialog-question";    urgency="critical" ;;
+        info) icon="dialog-information"; urgency="normal";   expire_time="${NOTIFY_EXPIRE_TIME:-5000}" ;;
+        warn) icon="dialog-warning";     urgency="critical"; expire_time="${NOTIFY_EXPIRE_TIME:-0}"     ;;
+        ask)  icon="dialog-question";    urgency="critical"; expire_time="${NOTIFY_EXPIRE_TIME:-0}"     ;;
         *)
             echo "notify-common: unknown level '$level'" >&2
             return 0
@@ -217,7 +224,7 @@ send_notification() {
     if [ -n "${TMUX_PANE:-}" ] && command -v notify-send >/dev/null 2>&1 \
        && [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ] \
        && notify-send --help 2>&1 | grep -q -- '--action'; then
-        setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$TMUX_PANE" "$icon" "$urgency" "$summary" "$body" \
+        setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$TMUX_PANE" "$icon" "$urgency" "$summary" "$body" "$expire_time" \
             </dev/null >/dev/null 2>&1 &
         disown
         return 0
@@ -233,6 +240,7 @@ send_notification() {
         --urgency="$urgency" \
         --icon="$icon" \
         --category="im" \
+        --expire-time="$expire_time" \
         "${desktop_entry_args[@]}" \
         -- \
         "$summary" "$body" \
