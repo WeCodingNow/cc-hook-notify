@@ -37,17 +37,31 @@ realize it isn't doing everything you'd expect.
   tmux client's terminal is the window-backend-focused window, by walking
   process ancestry from the focused window's PID up to the tmux client. No
   tmux, no focus gating.
-- **A D-Bus session bus + a notification daemon.** Notifications are delivered
-  via `notify-send` (needs its `-A`/`--wait`/`--id-fd` flags — libnotify
-  0.7.7+ — for the click-to-focus action button; older `notify-send`
-  versions still deliver plain notifications, just without the button).
-  Needs `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon running
-  (most Linux desktop environments ship one).
-- **Required binaries on `PATH`:** `jq`, `tmux`, `notify-send`, plus
-  whichever window backend's binaries apply (above). Click-to-focus
-  additionally uses `gdbus` to proactively close the notification if you
-  switch back to the pane manually instead of clicking; if it's missing
-  you still get the click-to-focus button, just not that convenience.
+- **A D-Bus session bus + a notification daemon.** Needs
+  `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon running (most Linux
+  desktop environments ship one), advertising the `actions` capability for the
+  "Focus terminal" button to appear.
+- **A supported delivery backend**, for posting the notification and catching
+  the click. Auto-detected by which tooling can actually render an action
+  button — independent of the window backend above, since that's a property of
+  the notification tooling, not the display server. See
+  `.claude/hooks/lib/notify-deliver-*.sh`.
+  - **`notify-send`** — preferred. Needs libnotify **0.8+**, for the
+    `-A`/`--action`, `--wait` and `--id-fd` flags. It holds the D-Bus
+    connection open for the notification's lifetime, so nothing has to watch
+    the bus separately.
+  - **`gdbus`** — fallback for an older libnotify, whose `notify-send` has no
+    `--action` at all. Posts `org.freedesktop.Notifications.Notify` directly
+    and watches the session bus with `dbus-monitor` for the resulting
+    `ActionInvoked`. Requests a `default` action too, so clicking the
+    notification body works as well as the button.
+  - **Neither available** — you still get plain notifications, just with no
+    button and no click-to-focus.
+- **Required binaries on `PATH`:** `jq`, `tmux`, `notify-send`, plus whichever
+  window backend's binaries apply (above), plus `gdbus` (and `dbus-monitor`, if
+  the `gdbus` delivery backend is the one in use). `gdbus` is also what
+  proactively closes the notification when you switch back to the pane manually
+  instead of clicking.
 
 In short: this is built for **Linux + (X11, Xwayland, or KDE Plasma Wayland)
 + tmux**. It is not going to help you on macOS, GNOME/Sway/Hyprland/other
@@ -73,18 +87,12 @@ All delivery goes through `lib/notify-common.sh`, which:
 - Checks whether the originating tmux pane is currently the focused window
   (via the detected window backend), and **suppresses the notification if
   you're already looking at it** (override with `NOTIFY_FORCE=1`).
-- Spawns `lib/notify-listener.sh` (detached, via `setsid`), which sends the
-  notification via `notify-send` with a "Focus terminal" action button and
-  blocks on it (`--wait`). When that action is invoked, it refocuses the
-  originating tmux pane and its terminal window (`tmux select-pane` + the
+- Spawns `lib/notify-listener.sh` (detached, via `setsid`), which posts the
+  notification through the detected delivery backend with a "Focus terminal"
+  action button and blocks until it's acted on. When that happens it refocuses
+  the originating tmux pane and its terminal window (`tmux select-pane` + the
   window backend's activate call). It also polls to proactively close the
   notification if you switch back to the pane manually instead of clicking.
-  (An earlier version drove a raw `org.freedesktop.Notifications.Notify`
-  D-Bus call directly and watched `dbus-monitor` for the click — that never
-  delivered a click signal on Plasma 6.7, a known upstream bug
-  ([KDE#314357](https://bugs.kde.org/show_bug.cgi?id=314357)), even though
-  the daemon reports action support. Driving `notify-send`'s own action
-  handling instead was confirmed to work.)
 - Expiry depends on urgency. `permission_prompt` notifications need a
   decision, so they're sticky by default — they stay up until you click,
   switch back to the pane, or the listener's safety-net timeout elapses,
@@ -101,15 +109,19 @@ Make sure the required binaries above are installed, e.g. on Debian/Ubuntu
 with X11:
 
 ```sh
-sudo apt install jq tmux xdotool x11-utils wmctrl libnotify-bin libglib2.0-bin
+sudo apt install jq tmux xdotool x11-utils wmctrl libnotify-bin libglib2.0-bin dbus
 ```
 
 or on KDE Plasma Wayland:
 
 ```sh
-sudo apt install jq tmux libnotify-bin libglib2.0-bin
+sudo apt install jq tmux libnotify-bin libglib2.0-bin dbus
 cargo install kdotool
 ```
+
+`dbus` supplies `dbus-monitor`, which the `gdbus` delivery backend needs. If
+your `libnotify-bin` is 0.8 or newer (`notify-send --version`), the
+`notify-send` backend is used instead and `dbus-monitor` goes unused.
 
 Then run Claude Code from inside a tmux pane, in a supported session (X11,
 Xwayland, or KDE Plasma Wayland).
@@ -151,6 +163,11 @@ A couple of environment variables tune behavior (see `lib/notify-common.sh`):
 
 - `NOTIFY_FORCE=1` — always send notifications, even when the pane is in
   focus. Useful for testing.
+- `NOTIFY_DELIVERY` — force a delivery backend instead of auto-detecting:
+  `notify-send` or `gdbus`, or a space-separated preference order. Useful for
+  testing the path a different machine would take. A forced backend whose
+  tooling is missing falls back to a plain notification rather than silently
+  picking the other one.
 - `NOTIFY_STATE_DIR` — where per-session "last notified turn" state is
   recorded (default `/tmp/cc-hook-notify/state`).
 - `NOTIFY_LISTENER_TIMEOUT` — safety-net timeout in seconds for the
