@@ -3,21 +3,12 @@
 # notify-listener.sh <tmux-pane-id> <icon> <urgency> <summary> [body] [expire-time]
 #
 # Spawned detached (setsid + disowned) by notify-common.sh's send_notification.
-# Drives notify-send's own action/wait support (-A/--wait/--id-fd) to display
-# a "Focus terminal" action button and block until the notification closes,
-# then refocuses the origin tmux pane + terminal window if that action was
-# invoked. Also polls whether the origin pane regains focus on its own (user
-# switched back manually instead of clicking) and proactively closes the
-# notification in that case, via the id captured through --id-fd.
-#
-# Earlier versions of this hook drove a raw D-Bus Notify call and parsed
-# dbus-monitor output for ActionInvoked directly. That never delivered a
-# click signal on Plasma 6.7 (KDE bug 314357 — notification action buttons /
-# clicks don't fire at all in some Plasma configurations), even though the
-# same daemon reports 'actions' as a supported capability. Going through
-# notify-send's own -A/--wait, instead of a hand-rolled Notify call, was
-# confirmed to work end-to-end on the same system, so that's the supported
-# path now.
+# Posts the notification through whichever notify-deliver-*.sh backend
+# _ensure_delivery_loaded resolves to, blocks until the user acts on it or it
+# closes some other way, then refocuses the origin tmux pane + terminal window
+# if an action was invoked. Also polls whether the origin pane regains focus on
+# its own (user switched back manually instead of clicking) and proactively
+# closes the notification in that case, via the id the backend reports.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
@@ -31,55 +22,49 @@ summary="${4:?summary required}"
 body="${5:-}"
 expire_time="${6:-0}"
 
+if ! _ensure_delivery_loaded; then
+    deliver_plain_notification "$icon" "$urgency" "$summary" "$body" "$expire_time"
+    exit 0
+fi
+
 work_dir="$(mktemp -d)"
 id_file="$work_dir/id"
 action_file="$work_dir/action"
+: > "$id_file"
+: > "$action_file"
 
-notify_pid=""
+deliver_pid=""
 watchdog_pid=""
 focus_poll_pid=""
 cleanup() {
-    [ -n "$notify_pid" ] && kill "$notify_pid" >/dev/null 2>&1
+    [ -n "$deliver_pid" ] && kill "$deliver_pid" >/dev/null 2>&1
     [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1
     [ -n "$focus_poll_pid" ] && kill "$focus_poll_pid" >/dev/null 2>&1
     rm -rf "$work_dir"
 }
 trap cleanup EXIT
 
-desktop_entry_args=()
-if _ensure_desktop_entry_installed; then
-    desktop_entry_args=(--hint="string:desktop-entry:$_NOTIFY_DESKTOP_ENTRY_ID")
-fi
+# Backgrounded in a subshell so the EXIT/TERM traps a backend installs to reap
+# its own children belong to that subshell rather than to this script.
+( delivery_notify_and_wait "$icon" "$urgency" "$summary" "$body" "$expire_time" \
+      "$id_file" "$action_file" ) &
+deliver_pid=$!
 
-notify-send \
-    --app-name="$APP_NAME" \
-    --urgency="$urgency" \
-    --icon="$icon" \
-    --category="im" \
-    "${desktop_entry_args[@]}" \
-    --expire-time="$expire_time" \
-    --id-fd=3 3>"$id_file" \
-    --action="focus=Focus terminal" \
-    --wait \
-    -- "$summary" "$body" \
-    > "$action_file" 2>/dev/null &
-notify_pid=$!
-
-( sleep "$LISTENER_TIMEOUT"; kill "$notify_pid" >/dev/null 2>&1 ) &
+( sleep "$LISTENER_TIMEOUT"; kill "$deliver_pid" >/dev/null 2>&1 ) &
 watchdog_pid=$!
 
-# Wait briefly for notify-send to have written the notification id before
+# Wait briefly for the backend to have reported the notification id before
 # starting the focus poll — it needs the id to close the notification early.
 notif_id=""
 for _ in $(seq 1 50); do
     [ -s "$id_file" ] && { notif_id="$(tr -d '[:space:]' <"$id_file")"; break; }
-    kill -0 "$notify_pid" >/dev/null 2>&1 || break
+    kill -0 "$deliver_pid" >/dev/null 2>&1 || break
     sleep 0.1
 done
 
 if [ -n "$notif_id" ]; then
     ( while sleep "${NOTIFY_FOCUS_POLL_INTERVAL:-2}"; do
-          kill -0 "$notify_pid" >/dev/null 2>&1 || break
+          kill -0 "$deliver_pid" >/dev/null 2>&1 || break
           if pane_in_focus "$pane_id"; then
               gdbus call --session --dest org.freedesktop.Notifications \
                   --object-path /org/freedesktop/Notifications \
@@ -103,9 +88,20 @@ refocus_pane() {
     return 0
 }
 
-wait "$notify_pid" 2>/dev/null
-notify_pid=""
+wait "$deliver_pid" 2>/dev/null
+deliver_rc=$?
+deliver_pid=""
 
-if [ "$(cat "$action_file" 2>/dev/null)" = "focus" ]; then
+# The backend failed before posting, so nothing reached the screen — notify
+# without the action button rather than swallowing the notification entirely.
+if [ "$deliver_rc" -ne 0 ] && [ ! -s "$id_file" ]; then
+    deliver_plain_notification "$icon" "$urgency" "$summary" "$body" "$expire_time"
+    exit 0
+fi
+
+# Any action id in the file means the user acted on the notification: the
+# backends request only actions that mean "take me back to that pane". An empty
+# file means it was dismissed, expired, or closed by the focus poll above.
+if [ -n "$(tr -d '[:space:]' <"$action_file" 2>/dev/null)" ]; then
     refocus_pane "$pane_id"
 fi

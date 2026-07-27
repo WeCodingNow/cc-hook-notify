@@ -15,6 +15,13 @@
 # in sibling notify-backend-*.sh files and loaded by _ensure_backend_loaded
 # below. Everything else in this file (ancestry walking, tmux introspection)
 # is backend-agnostic.
+#
+# Posting a clickable notification varies the same way — which is why it sits
+# behind its own contract (delivery_available, delivery_notify_and_wait) in
+# sibling notify-deliver-*.sh files, loaded by _ensure_delivery_loaded. The two
+# contracts are independent: delivery is chosen by which notification tooling
+# can render an action button, which has nothing to do with which display
+# server is running.
 
 APP_NAME="Claude Code"
 STATE_DIR="${NOTIFY_STATE_DIR:-/tmp/cc-hook-notify/state}"
@@ -22,6 +29,9 @@ LISTENER_TIMEOUT="${NOTIFY_LISTENER_TIMEOUT:-21600}"  # 6h safety net for the cl
 _NOTIFY_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 _NOTIFY_BACKEND=""
 _NOTIFY_BACKEND_LOADED=""
+_NOTIFY_DELIVERY_LOADED=""
+# Preference order for _ensure_delivery_loaded.
+_NOTIFY_DELIVERY_PREFERENCE="notify-send"
 _NOTIFY_DESKTOP_ENTRY_ID="cc-hook-notify"
 _NOTIFY_DESKTOP_ENTRY_READY=""
 
@@ -95,6 +105,34 @@ _ensure_backend_loaded() {
     esac
 
     _NOTIFY_BACKEND_LOADED="$backend"
+}
+
+# _ensure_delivery_loaded
+# Sources the first notify-deliver-*.sh whose delivery_available reports its
+# tooling is present, once, leaving that backend's delivery_notify_and_wait in
+# scope. Candidates are tried in _NOTIFY_DELIVERY_PREFERENCE order; each source
+# overwrites the previous candidate's functions, so only the winner's remain
+# reachable. NOTIFY_DELIVERY overrides the list (one name, or a space-separated
+# order) to force a specific backend.
+#
+# Returns 1 if nothing is usable — callers should fall back to
+# deliver_plain_notification, which drops the action button but still notifies.
+_ensure_delivery_loaded() {
+    [ -n "$_NOTIFY_DELIVERY_LOADED" ] && return 0
+
+    local name lib
+    for name in ${NOTIFY_DELIVERY:-$_NOTIFY_DELIVERY_PREFERENCE}; do
+        lib="$_NOTIFY_LIB_DIR/notify-deliver-$name.sh"
+        [ -f "$lib" ] || continue
+        # shellcheck source=/dev/null
+        source "$lib" || continue
+        if delivery_available; then
+            _NOTIFY_DELIVERY_LOADED="$name"
+            return 0
+        fi
+    done
+
+    return 1
 }
 
 # Is $1 an ancestor of (or equal to) pid $2? The terminal emulator process that
@@ -181,6 +219,32 @@ activate_window() {
     backend_activate_window "$wid"
 }
 
+# deliver_plain_notification <icon> <urgency> <summary> <body> <expire-time>
+# Posts a notification with no action button and nothing waiting on it. The
+# fallback for when no delivery backend can offer click-to-focus, and the
+# listener's safety net if its backend fails before posting.
+deliver_plain_notification() {
+    local icon="$1" urgency="$2" summary="$3" body="$4" expire_time="$5"
+    local desktop_entry_args=()
+
+    if _ensure_desktop_entry_installed; then
+        desktop_entry_args=(--hint="string:desktop-entry:$_NOTIFY_DESKTOP_ENTRY_ID")
+    fi
+
+    notify-send \
+        --app-name="$APP_NAME" \
+        --urgency="$urgency" \
+        --icon="$icon" \
+        --category="im" \
+        --expire-time="$expire_time" \
+        "${desktop_entry_args[@]}" \
+        -- \
+        "$summary" "$body" \
+        || echo "notify-common: notify-send failed" >&2
+
+    return 0
+}
+
 # send_notification <info|warn|ask> <summary> [body]
 # Never fatal to the caller: always returns 0, even if delivery fails.
 #
@@ -213,38 +277,19 @@ send_notification() {
         return 0
     fi
 
-    # Preferred path: hand delivery off to notify-listener.sh, which drives
-    # notify-send's own -A/--wait support to show a "Focus terminal" action
-    # and block until it's invoked or the notification closes some other
-    # way. (An earlier version made a raw D-Bus Notify call and parsed
-    # dbus-monitor output for ActionInvoked directly — that never delivered
-    # a click signal on Plasma 6.7, see KDE bug 314357, even though the
-    # daemon reports 'actions' as supported. notify-send's own -A/--wait was
-    # confirmed to work end-to-end on the same system.)
-    if [ -n "${TMUX_PANE:-}" ] && command -v notify-send >/dev/null 2>&1 \
-       && [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ] \
-       && notify-send --help 2>&1 | grep -q -- '--action'; then
+    # Preferred path: hand delivery off to notify-listener.sh, which posts
+    # through a delivery backend that can show a "Focus terminal" action and
+    # blocks until it's invoked or the notification closes some other way.
+    # Needs the origin pane to refocus later, so it's only viable inside tmux.
+    if [ -n "${TMUX_PANE:-}" ] && [ -x "$_NOTIFY_LIB_DIR/notify-listener.sh" ] \
+       && _ensure_delivery_loaded; then
         setsid "$_NOTIFY_LIB_DIR/notify-listener.sh" "$TMUX_PANE" "$icon" "$urgency" "$summary" "$body" "$expire_time" \
             </dev/null >/dev/null 2>&1 &
         disown
         return 0
     fi
 
-    local desktop_entry_args=()
-    if _ensure_desktop_entry_installed; then
-        desktop_entry_args=(--hint="string:desktop-entry:$_NOTIFY_DESKTOP_ENTRY_ID")
-    fi
-
-    notify-send \
-        --app-name="$APP_NAME" \
-        --urgency="$urgency" \
-        --icon="$icon" \
-        --category="im" \
-        --expire-time="$expire_time" \
-        "${desktop_entry_args[@]}" \
-        -- \
-        "$summary" "$body" \
-        || echo "notify-common: notify-send failed" >&2
+    deliver_plain_notification "$icon" "$urgency" "$summary" "$body" "$expire_time"
 
     return 0
 }
