@@ -30,8 +30,10 @@ _NOTIFY_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && 
 _NOTIFY_BACKEND=""
 _NOTIFY_BACKEND_LOADED=""
 _NOTIFY_DELIVERY_LOADED=""
-# Preference order for _ensure_delivery_loaded.
-_NOTIFY_DELIVERY_PREFERENCE="notify-send"
+# Preference order for _ensure_delivery_loaded. notify-send first: it holds the
+# D-Bus connection open for the notification's lifetime, so it needs no
+# bus-watching of its own.
+_NOTIFY_DELIVERY_PREFERENCE="notify-send gdbus"
 _NOTIFY_DESKTOP_ENTRY_ID="cc-hook-notify"
 _NOTIFY_DESKTOP_ENTRY_READY=""
 
