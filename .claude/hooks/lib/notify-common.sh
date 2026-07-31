@@ -18,10 +18,19 @@
 #
 # Posting a clickable notification varies the same way — which is why it sits
 # behind its own contract (delivery_available, delivery_notify_and_wait) in
-# sibling notify-deliver-*.sh files, loaded by _ensure_delivery_loaded. The two
-# contracts are independent: delivery is chosen by which notification tooling
-# can render an action button, which has nothing to do with which display
-# server is running.
+# sibling notify-deliver-*.sh files, loaded by _ensure_delivery_loaded.
+#
+# A tabbed terminal packs several panes' terminals into one window, so a window
+# handle alone can't say which of them the user is looking at, nor bring the
+# right one forward. That's a third contract (terminal_available,
+# terminal_find_tab, terminal_tab_is_current, terminal_activate_tab) in sibling
+# notify-terminal-*.sh files, loaded by _ensure_terminal_loaded. Where it
+# resolves a tab it refines the window backend's answer; where it doesn't —
+# untabbed terminal, or none implemented — the window handle stands on its own.
+#
+# The three contracts are independent: a display server, notification tooling
+# that can render an action button, and a terminal emulator are three unrelated
+# choices.
 
 APP_NAME="Claude Code"
 STATE_DIR="${NOTIFY_STATE_DIR:-/tmp/cc-hook-notify/state}"
@@ -30,10 +39,13 @@ _NOTIFY_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && 
 _NOTIFY_BACKEND=""
 _NOTIFY_BACKEND_LOADED=""
 _NOTIFY_DELIVERY_LOADED=""
+_NOTIFY_TERMINAL_LOADED=""
 # Preference order for _ensure_delivery_loaded. notify-send first: it holds the
 # D-Bus connection open for the notification's lifetime, so it needs no
 # bus-watching of its own.
 _NOTIFY_DELIVERY_PREFERENCE="notify-send gdbus"
+# Preference order for _ensure_terminal_loaded.
+_NOTIFY_TERMINAL_PREFERENCE="konsole"
 _NOTIFY_DESKTOP_ENTRY_ID="cc-hook-notify"
 _NOTIFY_DESKTOP_ENTRY_READY=""
 
@@ -137,8 +149,37 @@ _ensure_delivery_loaded() {
     return 1
 }
 
+# _ensure_terminal_loaded
+# Sources the first notify-terminal-*.sh whose terminal_available reports the
+# terminal it drives is running, once, leaving that backend's tab functions in
+# scope. Candidates are tried in _NOTIFY_TERMINAL_PREFERENCE order.
+# NOTIFY_TERMINAL overrides the list (one name, or a space-separated order);
+# a name with no matching file — NOTIFY_TERMINAL=none, say — disables the tab
+# layer outright.
+#
+# Returns 1 if nothing is usable — callers should fall back to treating the
+# terminal as untabbed, i.e. let the window handle answer on its own.
+_ensure_terminal_loaded() {
+    [ -n "$_NOTIFY_TERMINAL_LOADED" ] && return 0
+
+    local name lib
+    for name in ${NOTIFY_TERMINAL:-$_NOTIFY_TERMINAL_PREFERENCE}; do
+        lib="$_NOTIFY_LIB_DIR/notify-terminal-$name.sh"
+        [ -f "$lib" ] || continue
+        # shellcheck source=/dev/null
+        source "$lib" || continue
+        if terminal_available; then
+            _NOTIFY_TERMINAL_LOADED="$name"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
 # Is $1 an ancestor of (or equal to) pid $2? The terminal emulator process that
-# owns the X11 window is always an ancestor of the tmux client running inside it.
+# owns the X11 window is always an ancestor of the tmux client running inside it,
+# as is the shell a terminal starts in the tab hosting that client.
 is_ancestor() {
     local target="$1" pid="$2" i ppid
     for i in $(seq 1 20); do
@@ -163,7 +204,7 @@ pane_in_focus() {
     command -v tmux >/dev/null 2>&1 || return 1
     _ensure_backend_loaded || return 1
 
-    local sess win_active attached active_pid cpid
+    local sess win_active attached active_pid cpid tab tabbed=0
 
     sess=$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null) || return 1
     win_active=$(tmux display-message -p -t "$pane" '#{window_active}' 2>/dev/null) || return 1
@@ -175,9 +216,23 @@ pane_in_focus() {
     active_pid=$(backend_focused_window_pid) || return 1
     [ -n "$active_pid" ] || return 1
 
+    # Loaded here rather than inside the loop: a command substitution runs in a
+    # subshell, so a backend sourced from one is gone by the time its
+    # terminal_tab_is_current would be called below.
+    _ensure_terminal_loaded && tabbed=1
+
     while read -r cpid; do
         [ -n "$cpid" ] || continue
-        is_ancestor "$active_pid" "$cpid" && return 0
+        is_ancestor "$active_pid" "$cpid" || continue
+
+        # The focused window hosts this client — but a tabbed terminal shows one
+        # tab at a time, so the client also has to be in the tab that's up front.
+        # Another client of the same session may still be, hence the continue.
+        if [ "$tabbed" = 1 ] && tab="$(terminal_find_tab "$cpid")" && [ -n "$tab" ]; then
+            terminal_tab_is_current "$tab" || continue
+        fi
+
+        return 0
     done < <(tmux list-clients -t "$sess" -F '#{client_pid}' 2>/dev/null)
 
     return 1
@@ -188,37 +243,65 @@ in_focus() {
     pane_in_focus "${TMUX_PANE:-}"
 }
 
-# find_terminal_window <tmux-session-name>
-# Prints the backend-specific window handle (e.g. wmctrl's hex window id on
-# X11, a KWin window UUID on KDE Wayland) hosting a client attached to the
-# given tmux session, or nothing if none is found. The handle is opaque —
-# pass it straight to activate_window, don't parse it.
-find_terminal_window() {
-    local sess="$1" cpid wid wpid
+# find_terminal_target <tmux-session-name>
+# Prints "<window-handle> <tab-handle>" for the terminal hosting a client
+# attached to the given tmux session, or nothing if none is found. The window
+# handle is backend-specific (wmctrl's hex window id on X11, a KWin window UUID
+# on KDE Wayland) and never contains a space, so callers split it off with
+# `read -r wid tab`. The tab handle is empty on an untabbed terminal. Both are
+# opaque — pass them straight to activate_terminal_target, don't parse them.
+#
+# Window and tab are resolved from the same client in a single pass: looking
+# them up separately could pair a window with a tab belonging to a different
+# client of the same session.
+find_terminal_target() {
+    local sess="$1" cpid wid wpid tab entry tabbed=0
     _ensure_backend_loaded || return 1
+    _ensure_terminal_loaded && tabbed=1
+
+    local -a windows=()
+    mapfile -t windows < <(backend_list_window_pids)
 
     while read -r cpid; do
         [ -n "$cpid" ] || continue
-        while read -r wid wpid; do
+        for entry in "${windows[@]}"; do
+            read -r wid wpid <<<"$entry"
             [ -n "$wid" ] && [ -n "$wpid" ] || continue
             if is_ancestor "$wpid" "$cpid"; then
-                echo "$wid"
+                tab=""
+                if [ "$tabbed" = 1 ]; then
+                    tab="$(terminal_find_tab "$cpid")" || tab=""
+                fi
+                printf '%s %s\n' "$wid" "$tab"
                 return 0
             fi
-        done < <(backend_list_window_pids)
+        done
     done < <(tmux list-clients -t "$sess" -F '#{client_pid}' 2>/dev/null)
     return 1
 }
 
 # activate_window <window-handle>
 # Raises/focuses the window identified by a handle previously returned from
-# find_terminal_window. No-ops (return 1) if the backend can't be
+# find_terminal_target. No-ops (return 1) if the backend can't be
 # determined or the underlying tool fails.
 activate_window() {
     local wid="$1"
     [ -n "$wid" ] || return 1
     _ensure_backend_loaded || return 1
     backend_activate_window "$wid"
+}
+
+# activate_terminal_target <window-handle> [tab-handle...]
+# Brings a target from find_terminal_target to the front: the tab first, so the
+# window doesn't come up showing the wrong one and then switch.
+activate_terminal_target() {
+    local wid="$1" tab="${*:2}"
+
+    if [ -n "$tab" ] && _ensure_terminal_loaded; then
+        terminal_activate_tab "$tab"
+    fi
+
+    activate_window "$wid"
 }
 
 # deliver_plain_notification <icon> <urgency> <summary> <body> <expire-time>

@@ -5,8 +5,9 @@
 # Spawned detached (setsid + disowned) by notify-common.sh's send_notification.
 # Posts the notification through whichever notify-deliver-*.sh backend
 # _ensure_delivery_loaded resolves to, blocks until the user acts on it or it
-# closes some other way, then refocuses the origin tmux pane + terminal window
-# if an action was invoked. Also polls whether the origin pane regains focus on
+# closes some other way, then refocuses the origin tmux pane and brings its
+# terminal window — and, on a tabbed terminal, its tab — to the front if an
+# action was invoked. Also polls whether the origin pane regains focus on
 # its own (user switched back manually instead of clicking) and proactively
 # closes the notification in that case, via the id the backend reports.
 set -uo pipefail
@@ -77,14 +78,15 @@ if [ -n "$notif_id" ]; then
 fi
 
 refocus_pane() {
-    local pane="$1" sess wid
+    local pane="$1" sess target wid tab
     sess=$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null) || return 0
 
     tmux select-window -t "$pane" 2>/dev/null
     tmux select-pane -t "$pane" 2>/dev/null
 
-    wid="$(find_terminal_window "$sess")"
-    [ -n "$wid" ] && activate_window "$wid"
+    target="$(find_terminal_target "$sess")" || return 0
+    read -r wid tab <<<"$target"
+    [ -n "$wid" ] && activate_terminal_target "$wid" "$tab"
     return 0
 }
 

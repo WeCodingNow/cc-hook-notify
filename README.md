@@ -4,8 +4,8 @@ Desktop notifications for [Claude Code](https://claude.com/claude-code), driven 
 `Stop` and `Notification` hooks. When Claude finishes a turn, is waiting idle for
 your next prompt, or needs a permission decision, you get a native desktop
 notification — but only if you're not already looking at the pane it came from.
-Click the notification to jump straight back to the right tmux pane and terminal
-window.
+Click the notification to jump straight back to the right tmux pane, terminal
+window, and — in a tabbed terminal — terminal tab.
 
 ## Requirements — read this first
 
@@ -37,6 +37,22 @@ realize it isn't doing everything you'd expect.
   tmux client's terminal is the window-backend-focused window, by walking
   process ancestry from the focused window's PID up to the tmux client. No
   tmux, no focus gating.
+- **A terminal backend** — *optional*, and only relevant to terminals with
+  tabs. Such a terminal runs every tab in one process behind one window, so
+  process ancestry alone resolves to that shared window and can't tell which
+  tab you're actually looking at, nor bring the right one forward. A terminal
+  backend supplies that missing half. See
+  `.claude/hooks/lib/notify-terminal-*.sh`.
+  - **Konsole** — needs `gdbus`. Drives Konsole's D-Bus API
+    (`org.kde.konsole.Session`/`.Window`) to map a tmux client to the tab
+    running it, tell whether that tab is up front, and select it on click.
+  - **Everything else** — untabbed terminals need nothing here; other tabbed
+    terminals fall back to window-level behaviour, which will notify correctly
+    but can leave the click showing the wrong tab. Adding one means
+    implementing `terminal_available`, `terminal_find_tab`,
+    `terminal_tab_is_current`, and `terminal_activate_tab` in a new
+    `notify-terminal-*.sh` (see `notify-terminal-konsole.sh` for the shape) and
+    adding its name to `_NOTIFY_TERMINAL_PREFERENCE` in `notify-common.sh`.
 - **A D-Bus session bus + a notification daemon.** Needs
   `DBUS_SESSION_BUS_ADDRESS` set and a notification daemon running (most Linux
   desktop environments ship one), advertising the `actions` capability for the
@@ -85,14 +101,17 @@ Two hooks are wired up in `.claude/settings.json`:
 All delivery goes through `lib/notify-common.sh`, which:
 
 - Checks whether the originating tmux pane is currently the focused window
-  (via the detected window backend), and **suppresses the notification if
-  you're already looking at it** (override with `NOTIFY_FORCE=1`).
+  (via the detected window backend) *and*, on a tabbed terminal, sits in the
+  tab that terminal is displaying (via the detected terminal backend), and
+  **suppresses the notification if you're already looking at it** (override
+  with `NOTIFY_FORCE=1`).
 - Spawns `lib/notify-listener.sh` (detached, via `setsid`), which posts the
   notification through the detected delivery backend with a "Focus terminal"
   action button and blocks until it's acted on. When that happens it refocuses
-  the originating tmux pane and its terminal window (`tmux select-pane` + the
-  window backend's activate call). It also polls to proactively close the
-  notification if you switch back to the pane manually instead of clicking.
+  the originating tmux pane, its terminal tab, and its terminal window (`tmux
+  select-pane` + the terminal backend's tab selection + the window backend's
+  activate call). It also polls to proactively close the notification if you
+  switch back to the pane manually instead of clicking.
 - Expiry depends on urgency. `permission_prompt` notifications need a
   decision, so they're sticky by default — they stay up until you click,
   switch back to the pane, or the listener's safety-net timeout elapses,
@@ -168,6 +187,11 @@ A couple of environment variables tune behavior (see `lib/notify-common.sh`):
   testing the path a different machine would take. A forced backend whose
   tooling is missing falls back to a plain notification rather than silently
   picking the other one.
+- `NOTIFY_TERMINAL` — force a terminal backend instead of auto-detecting:
+  `konsole`, or a space-separated preference order. A name with no matching
+  `notify-terminal-*.sh` (`NOTIFY_TERMINAL=none`, say) turns the tab layer off
+  entirely, leaving focus detection and click-to-focus working at window
+  granularity.
 - `NOTIFY_STATE_DIR` — where per-session "last notified turn" state is
   recorded (default `/tmp/cc-hook-notify/state`).
 - `NOTIFY_LISTENER_TIMEOUT` — safety-net timeout in seconds for the
