@@ -1,0 +1,3 @@
+[submodule "vendor/extension-installer"]
+	path = vendor/extension-installer
+	url = git@github.com:WeCodingNow/cc-extension-installer.git

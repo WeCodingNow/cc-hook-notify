@@ -148,33 +148,65 @@ Xwayland, or KDE Plasma Wayland).
 No build step, no dependencies beyond the shell scripts and the system
 binaries.
 
-### Option 1: global install script (recommended)
+### Install
 
 ```sh
-./install.sh
+./install.py --global   # ~/.claude/hooks: on-stop.sh, on-notification.sh, lib
+./install.py            # the current directory's project: ./.claude/hooks
 ```
 
-This does two things:
+The installer lays three symlinks into the destination's `hooks/` directory
+— `on-stop.sh`, `on-notification.sh`, and `lib`, each pointing into this
+checkout — so the settings file references stable paths that do not depend
+on where this repository lives. `./install.py --global --check` verifies
+the installed state and changes nothing. The symlinks point at this
+checkout, so after moving the repository, re-run the installer to re-point
+them. `python3` must be on `PATH`. Applied globally, this fires for every
+project you run Claude Code in (from inside a supported tmux session), not
+just this repo.
 
-1. **Symlinks** `.claude/hooks/on-stop.sh`, `.claude/hooks/on-notification.sh`,
-   and `.claude/hooks/lib/` to `~/.claude/hooks/`, so `settings.json`
-   references stable paths that don't depend on where this repo happens to
-   live (or whose home directory it was cloned under).
-2. **Merges** `Stop` and `Notification` (`permission_prompt`, `idle_prompt`)
-   hook entries pointing at those symlinks into `~/.claude/settings.json`,
-   creating the file and any missing `hooks`/`hooks.Stop`/`hooks.Notification`
-   keys as needed.
+### Registering the hooks
 
-It's idempotent — safe to re-run, never duplicates an entry, and never
-touches any other hooks already registered under `Stop`/`Notification`.
-Requires `jq`. Applied globally, this fires for every project you run
-Claude Code in (from inside a supported tmux session), not just this repo.
+Claude Code fires a hook only when the matching entry exists in a settings
+file, and the installer does not write settings files, so registration is
+a manual step. Merge the block below into `~/.claude/settings.json` (every
+project) or into `<project>/.claude/settings.local.json` (one project),
+creating the `hooks` key if it is not there yet and leaving other entries
+alone. This repository's `.claude/settings.json` carries the same block
+with `${CLAUDE_PROJECT_DIR}` in place of `$HOME`, for a per-project
+install that copies the hooks into the project instead of linking them.
 
-### Option 2: per-project copy
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "$HOME/.claude/hooks/on-stop.sh", "async": true }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt",
+        "hooks": [
+          { "type": "command", "command": "$HOME/.claude/hooks/on-notification.sh", "args": ["permission_prompt"], "async": true }
+        ]
+      },
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          { "type": "command", "command": "$HOME/.claude/hooks/on-notification.sh", "args": ["idle_prompt"], "async": true }
+        ]
+      }
+    ]
+  }
+}
+```
 
-Copy `.claude/hooks/` and the `hooks` section of `.claude/settings.json`
-into your project (or clone/merge this whole repo if you want it
-standalone). Scoped to that one project only.
+A hook command runs as a shell command line, so `$HOME` resolves at run
+time; an absolute path to the same file works the same. Settings are read
+when a session starts — restart Claude Code afterwards.
 
 ## Configuration
 
